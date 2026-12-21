@@ -2990,3 +2990,80 @@ fn test_compact_soroban_host_import_codes() {
         );
     }
 }
+
+// ---- issue #157: non-Soroban compiler custom sections ----
+
+#[test]
+fn test_standard_compiler_custom_sections() {
+    // Rust/LLVM compilers emit name, producers and target_features. They are not
+    // Soroban claims, so parsing must ignore them while still counting them as
+    // custom sections toward the cap.
+    let standard: [(&str, &[u8]); 3] = [
+        ("name", b"\x00\x04main"),
+        ("producers", b"processed-by\x00rustc"),
+        ("target_features", b"\x01\x02+bulk-memory"),
+    ];
+    let base = scan(
+        &module(&[("l", "6")], &["f"], &[SPEC]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    let mut sections: Vec<(&str, &[u8])> = vec![SPEC];
+    sections.extend_from_slice(&standard);
+    let report = scan(
+        &module(&[("l", "6")], &["f"], &sections),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+
+    assert_eq!(report.indicators, base.indicators);
+    assert_eq!(
+        report.indicators.iter().map(|i| i.code).collect::<Vec<_>>(),
+        ["S-UPGRADEABLE"]
+    );
+    assert_eq!(report.claimed_meta, base.claimed_meta);
+    assert_eq!(report.not_checked, base.not_checked);
+    assert_eq!(
+        report.metrics.section_count,
+        base.metrics.section_count + standard.len()
+    );
+
+    // The cap still counts standard compiler sections like any other custom section.
+    let names = ["name", "producers", "target_features"];
+    let many: Vec<(&str, &[u8])> = (0..=MAX_CUSTOM_SECTIONS)
+        .map(|i| (names[i % names.len()], &b""[..]))
+        .collect();
+    assert!(
+        scan(
+            &module(&[], &[], &many[..MAX_CUSTOM_SECTIONS]),
+            &KnownBadHashes::default()
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        scan(&module(&[], &[], &many), &KnownBadHashes::default()),
+        Err(ScanError::LimitExceeded("custom_sections"))
+    );
+}
+
+// ---- issue #160: byte-identical serialization across repeated runs ----
+
+#[test]
+fn test_scan_report_byte_identical_determinism() {
+    let known_bad = KnownBadHashes::default();
+    let fixtures = [
+        ("realistic 200KB module", realistic_200kb_module()),
+        (
+            "multi-indicator module",
+            module(&[("l", "6"), ("l", "3"), ("d", "_")], &["a", "b"], &[]),
+        ),
+    ];
+
+    for (label, bytes) in fixtures {
+        let first = serde_json::to_string(&scan(&bytes, &known_bad).unwrap()).unwrap();
+        for run in 1..20 {
+            let again = serde_json::to_string(&scan(&bytes, &known_bad).unwrap()).unwrap();
+            assert_eq!(again, first, "{label} run {run}");
+        }
+    }
+}
